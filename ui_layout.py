@@ -57,7 +57,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 # =============================================
 # LLM 调用
 # =============================================
-def call_llm(messages: list, model: str = LLM_MODEL, temperature: float = 0.7) -> str:
+def call_llm(messages: list, model: str = LLM_MODEL, temperature: float = 0.7, max_tokens: int = None) -> str:
     headers = {
         "Authorization": f"Bearer {API_KEY}",
         "Content-Type": "application/json",
@@ -68,6 +68,8 @@ def call_llm(messages: list, model: str = LLM_MODEL, temperature: float = 0.7) -
         "temperature": temperature,
         "stream": False,
     }
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
     resp = requests.post(
         f"{BASE_URL}/compatible-mode/v1/chat/completions",
         headers=headers, json=payload, timeout=60,
@@ -125,35 +127,67 @@ def identify_intent(user_text: str) -> Tuple[str, str]:
 # =============================================
 # 提示词生成
 # =============================================
-DEFAULT_SYSTEM_PROMPT = """你是一位专业的 AI 绘画提示词工程师。根据用户提供的文章内容，生成一个高质量的英文绘画提示词。
+SYSTEM_PROMPT_DEFAULT = """你现在是一个创建NanoBanana画图提示词的助手。
+需要根据我的内容处理，我这个图片的作用是能说明这一段在说什么，并且让大家知道这段话的上下结构就是整体说的是什么意思。
+里面可能会类似PPT有一些讲解（如：左上角展示核心观点，右下角展示数据）。
+设计风格要求：简约，Apple设计思维（Apple Design Philosophy）。
+约束：请直接返回NanoBanana可用的英文提示词，不要返回任何解释、前缀或多余的废话。
+关键要求：提示词必须以Apple Design Philosophy或Apple style开头，且必须包含1024x1024，长度在50到200个字符之间。"""
 
-要求：
-1. 使用英文输出，便于生图模型理解
-2. 描述清晰的画面构图、视觉风格、色彩基调
-3. 适合文生图，避免抽象概念
-4. 长度控制在 50-150 词
-5. 仅输出提示词本身，不加任何解释"""
+def validate_generated_prompt(prompt: str) -> Tuple[bool, str]:
+    """校验生成的提示词是否符合要求。返回 (通过, 原因)"""
+    prompt = prompt.strip()
 
-def generate_image_prompt(user_text: str, system_prompt: str, intent_label: str) -> str:
-    """根据意图和文本生成生图提示词"""
-    if "直接绘图" in intent_label:
-        # 直接绘图：把用户输入翻译/优化为英文提示词
-        messages = [
-            {"role": "system", "content": "你是一个绘画提示词优化器。将用户的绘图指令转换为高质量的英文提示词（50-150词），仅输出提示词本身。"},
-            {"role": "user", "content": user_text},
-        ]
-    else:
-        # 文章配图：根据系统约束生成提示词
-        sys_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
-        messages = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": f"为以下内容生成配图提示词：\n{user_text}"},
-        ]
+    # 1. 纯英文检测（不允许中文）
+    if any('一' <= c <= '鿿' for c in prompt):
+        return False, "提示词包含中文字符，需要纯英文"
 
-    try:
-        return call_llm(messages, model=LLM_MODEL_STRONG, temperature=0.8)
-    except Exception as e:
-        return f"[提示词生成失败: {e}]"
+    # 2. 必须包含 Apple 相关关键词
+    is_apple = "apple" in prompt.lower()
+    is_style = ("design philosophy" in prompt.lower()
+                or "apple style" in prompt.lower()
+                or "apple design" in prompt.lower())
+    if not (is_apple or is_style):
+        return False, "提示词未包含 Apple Design Philosophy / Apple style"
+
+    # 3. 必须包含 1024x1024
+    if "1024x1024" not in prompt:
+        return False, "提示词未包含 1024x1024"
+
+    # 4. 长度 50–200 字符
+    length = len(prompt)
+    if length < 50:
+        return False, f"提示词长度仅 {length} 字符（要求 50–200）"
+    if length > 200:
+        return False, f"提示词长度 {length} 字符（要求 50–200）"
+
+    return True, ""
+
+def generate_image_prompt(user_text: str, final_system_prompt: str) -> str:
+    """
+    调用 LLM 生成英文生图提示词。
+    user_text: 用户原始输入
+    final_system_prompt: 最终确认的 System Prompt（禁用状态下取默认值）
+    """
+    # 标准 Chat 消息列表结构
+    messages = [
+        {"role": "system", "content": final_system_prompt},
+        {"role": "user", "content": f"请为以下内容生成视觉提示词：\n\n{user_text}"},
+    ]
+
+    raw = call_llm(messages, model=LLM_MODEL_STRONG, temperature=0.7, max_tokens=200)
+    raw = raw.strip()
+
+    # 清理可能的 markdown 包裹
+    if raw.startswith("```"):
+        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+
+    # 校验
+    ok, reason = validate_generated_prompt(raw)
+    if not ok:
+        raise ValueError(f"提示词校验失败：{reason}。\nLLM 返回: {raw[:100]}...")
+
+    return raw
 
 # =============================================
 # 图片生成（通义万相异步 API）
@@ -219,20 +253,55 @@ def on_identify_intent(user_text: str):
 
     is_article = "文章配图" in label
     return (
-        label,                                           # intent_status
-        gr.update(interactive=is_article, value=DEFAULT_SYSTEM_PROMPT if is_article else ""),  # system_prompt
-        gr.update(interactive=is_article),               # confirm_prompt_btn
-        "",                                               # generation_prompt (清空)
-        gr.update(interactive=False),                     # generate_btn
+        label,                                                              # intent_status
+        gr.update(interactive=is_article, value=SYSTEM_PROMPT_DEFAULT),     # system_prompt
+        gr.update(interactive=True),                                        # confirm_prompt_btn (两种意图均可点击)
+        "",                                                                 # generation_prompt (清空)
+        gr.update(interactive=False),                                       # generate_btn
     )
 
 def on_confirm_prompt(user_text: str, system_prompt: str, intent_status: str):
     """确认生成提示词按钮回调"""
-    prompt = generate_image_prompt(user_text, system_prompt, intent_status)
-    return (
-        prompt,                               # generation_prompt
-        gr.update(interactive=True),           # generate_btn
-    )
+    if not user_text or not user_text.strip():
+        return (
+            "",
+            gr.update(interactive=False),
+            "❌ 请先输入文本",
+        )
+
+    # 确定最终 System Prompt
+    is_article = "文章配图" in intent_status
+    final_system_prompt = system_prompt if (is_article and system_prompt.strip()) else SYSTEM_PROMPT_DEFAULT
+
+    try:
+        prompt = generate_image_prompt(user_text, final_system_prompt)
+        new_status = intent_status + "\n✅ 提示词生成成功，可修改后生成图片"
+        return (
+            prompt,                           # generation_prompt
+            gr.update(interactive=True),       # generate_btn
+            new_status,                        # intent_status
+        )
+    except ValueError as e:
+        # 校验失败
+        return (
+            "",                                 # generation_prompt 清空
+            gr.update(interactive=False),       # generate_btn 禁用
+            f"{intent_status}\n❌ {e}",         # intent_status 追加错误
+        )
+    except Exception as e:
+        # API 调用失败
+        return (
+            "",
+            gr.update(interactive=False),
+            f"{intent_status}\n❌ 提示词生成失败：{e}",
+        )
+
+def on_generation_prompt_change(generation_prompt: str):
+    """用户在 generation_prompt 中手动修改/清空时触发"""
+    if not generation_prompt or not generation_prompt.strip():
+        return gr.update(interactive=False)  # 清空时禁用
+    else:
+        return gr.update(interactive=True)   # 非空时激活
 
 def on_generate(generation_prompt: str, ref_image_path: Optional[str]):
     """生成图片按钮回调"""
@@ -318,7 +387,13 @@ with gr.Blocks(title="LLM 驱动的文生图全流程工具") as demo:
     confirm_prompt_btn.click(
         fn=on_confirm_prompt,
         inputs=[input_text, system_prompt, intent_status],
-        outputs=[generation_prompt, generate_btn],
+        outputs=[generation_prompt, generate_btn, intent_status],
+    )
+
+    generation_prompt.change(
+        fn=on_generation_prompt_change,
+        inputs=[generation_prompt],
+        outputs=[generate_btn],
     )
 
     generate_btn.click(
